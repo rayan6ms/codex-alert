@@ -79,11 +79,23 @@ def questions_text(questions):
 
 
 def settings():
-    return load_json(SETTINGS_FILE, {"t3_integration": False})
+    return load_json(SETTINGS_FILE, {"t3_integration": False, "t3_only": False})
 
 
 def t3_enabled():
     return settings().get("t3_integration") is True
+
+
+def t3_only():
+    current = settings()
+    return current.get("t3_integration") is True and current.get("t3_only") is True
+
+
+def t3_mode():
+    current = settings()
+    if current.get("t3_integration") is not True:
+        return "off"
+    return "only" if current.get("t3_only") is True else "on"
 
 
 def t3_watcher_active(lock_file=None):
@@ -103,10 +115,17 @@ def t3_watcher_active(lock_file=None):
         return False
 
 
-def set_t3_enabled(enabled):
+def set_t3_mode(mode):
+    if mode not in ("on", "off", "only"):
+        raise ValueError(f"unsupported T3 mode: {mode}")
     value = settings()
-    value["t3_integration"] = bool(enabled)
+    value["t3_integration"] = mode in ("on", "only")
+    value["t3_only"] = mode == "only"
     atomic_json(SETTINGS_FILE, value)
+
+
+def set_t3_enabled(enabled):
+    set_t3_mode("on" if enabled else "off")
 
 
 def open_t3_db(path):

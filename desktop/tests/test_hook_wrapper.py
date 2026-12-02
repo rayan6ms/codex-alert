@@ -20,6 +20,14 @@ _LOADER.exec_module(MODULE)
 
 
 class HookWrapperTests(unittest.TestCase):
+    def setUp(self):
+        import codex_alert_common as common
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        patcher = patch.object(common, "SETTINGS_FILE", Path(temporary.name) / "settings.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_ephemeral_codex_exec_is_ignored(self):
         self.assertTrue(MODULE.is_ephemeral_codex_exec([
             ["/usr/lib/codex", "exec", "--ephemeral", "--model", "gpt-5.6-luna"],
@@ -469,6 +477,73 @@ class HookWrapperTests(unittest.TestCase):
         command = launch.call_args_list[0].args[0]
         self.assertEqual(command[command.index("--title") + 1], "Finished ✅ · Agents Alert")
         self.assertEqual(command[command.index("--body") + 1], "codex · gpt-6.2-sol\nDone.")
+
+    def test_t3_only_ignores_non_t3_codex_hooks_and_dispatches_t3_events(self):
+        non_t3_payload = json.dumps({
+            "session_id": "codex-wingman-session",
+            "turn_id": "turn-1",
+            "cwd": "/tmp/codex-wingman",
+            "last_assistant_message": "Job done.",
+        })
+        t3_payload = json.dumps({
+            "session_id": "codex-t3-session",
+            "turn_id": "turn-2",
+            "t3_thread_id": "t3-thread-9",
+            "cwd": "/tmp/project",
+            "last_assistant_message": "Finished task.",
+        })
+        with (
+            patch.object(MODULE, "t3_only", return_value=True),
+            patch.object(MODULE, "dispatch", return_value=0) as dispatch,
+            patch.object(MODULE, "log"),
+        ):
+            for argv in ([str(SCRIPT)], [str(SCRIPT), "--failure"], [str(SCRIPT), "--waiting-input"]):
+                with (
+                    patch("sys.argv", argv),
+                    patch("sys.stdin", io.StringIO(non_t3_payload)),
+                    patch("sys.stdout", io.StringIO()) as stdout,
+                ):
+                    self.assertEqual(MODULE.main(), 0)
+                    self.assertEqual(json.loads(stdout.getvalue()), {})
+            dispatch.assert_not_called()
+
+            with (
+                patch("sys.argv", [str(SCRIPT), "--account", "codex"]),
+                patch("sys.stdin", io.StringIO(t3_payload)),
+                patch("sys.stdout", io.StringIO()) as stdout,
+            ):
+                self.assertEqual(MODULE.main(), 0)
+                self.assertEqual(json.loads(stdout.getvalue()), {})
+            dispatch.assert_called_once()
+
+    def test_t3_only_ignores_native_claude_and_antigravity_hooks_with_valid_responses(self):
+        cases = [
+            (["--provider", "claude-code"], '{"hook_event_name":"Stop","session_id":"s1"}', {}),
+            (
+                ["--provider", "antigravity", "--hook-event", "Stop"],
+                '{"conversationId":"c1","terminationReason":"model_stop","fullyIdle":true}',
+                {"decision": "stop"},
+            ),
+            (
+                ["--provider", "antigravity", "--hook-event", "PreToolUse"],
+                '{"conversationId":"c1","toolCall":{"name":"ask_question","args":{"questions":[{"question":"?"}]}}}',
+                {"decision": "allow"},
+            ),
+        ]
+        with (
+            patch.object(MODULE, "t3_only", return_value=True),
+            patch.object(MODULE, "dispatch") as dispatch,
+            patch.object(MODULE, "log"),
+        ):
+            for extra_args, payload, expected_response in cases:
+                with (
+                    patch("sys.argv", [str(SCRIPT), *extra_args]),
+                    patch("sys.stdin", io.StringIO(payload)),
+                    patch("sys.stdout", io.StringIO()) as stdout,
+                ):
+                    self.assertEqual(MODULE.main(), 0)
+                    self.assertEqual(json.loads(stdout.getvalue()), expected_response)
+            dispatch.assert_not_called()
 
 
 if __name__ == "__main__":

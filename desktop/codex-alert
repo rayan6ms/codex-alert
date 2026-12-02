@@ -22,7 +22,13 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from agents_alert_providers import PROVIDER_NAMES, add_provider_hooks, provider_config, provider_installed
+from agents_alert_providers import (
+    PROVIDER_NAMES,
+    add_provider_hooks,
+    provider_config,
+    provider_installed,
+    remove_provider_hooks,
+)
 from codex_alert_common import (
     APP_NAME,
     CERTIFICATE_FILE,
@@ -35,7 +41,10 @@ from codex_alert_common import (
     phone,
     phone_configured,
     set_t3_enabled,
+    set_t3_mode,
     settings,
+    t3_mode,
+    t3_only,
 )
 
 
@@ -172,6 +181,81 @@ def add_codex_hook(value):
 
 def sync_hook_file(path):
     return sync_hook_configuration(path, add_codex_hook)
+
+
+def remove_codex_hook(value):
+    hooks = value.get("hooks")
+    if not isinstance(hooks, dict):
+        return
+    stop = hooks.get("Stop")
+    if not isinstance(stop, list):
+        return
+    cleaned_stop = []
+    removed_any = False
+    for group in stop:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+            cleaned_stop.append(group)
+            continue
+        original = group["hooks"]
+        retained = [entry for entry in original if not is_codex_alert_hook(entry)]
+        if len(retained) != len(original):
+            removed_any = True
+            if retained:
+                updated = dict(group)
+                updated["hooks"] = retained
+                cleaned_stop.append(updated)
+        else:
+            cleaned_stop.append(group)
+    if removed_any:
+        if cleaned_stop:
+            hooks["Stop"] = cleaned_stop
+        else:
+            hooks.pop("Stop", None)
+
+
+def remove_native_hooks(quiet=False):
+    failures = []
+    shared_targets = {}
+    for home in codex_homes():
+        hook_path = home / "hooks.json"
+        if not hook_path.exists() and not hook_path.is_symlink():
+            continue
+        try:
+            target = hook_target(hook_path)
+            identity = target.resolve(strict=False)
+            shared_targets.setdefault(identity, hook_path)
+        except RuntimeError as exc:
+            failures.append(str(exc))
+    removed_codex = 0
+    for hook_path in shared_targets.values():
+        try:
+            if sync_hook_configuration(hook_path, remove_codex_hook):
+                removed_codex += 1
+        except RuntimeError as exc:
+            failures.append(str(exc))
+    HOOK_TRUST_CACHE.unlink(missing_ok=True)
+
+    removed_providers = []
+    for candidate, name in PROVIDER_NAMES.items():
+        path = provider_config(candidate)
+        if not path.exists() and not path.is_symlink():
+            continue
+        try:
+            if sync_hook_configuration(
+                path, lambda config, current=candidate: remove_provider_hooks(config, current)
+            ):
+                removed_providers.append(name)
+        except (OSError, RuntimeError) as exc:
+            failures.append(f"{name} hooks in {path}: {exc}")
+
+    if not quiet:
+        if removed_codex or removed_providers:
+            print("Disabled native provider hooks for T3-only mode.")
+        else:
+            print("T3-only mode is active; native provider hooks are disabled.")
+    for failure in failures:
+        print(f"Warning: {failure}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def hook_file_configured(path):
@@ -538,6 +622,15 @@ def sync_hooks(quiet=False):
 
 
 def setup_providers(provider=None, quiet=False):
+    if t3_only():
+        if provider is not None:
+            print(
+                "T3-only mode is active; run 'agents-alert t3 on' or "
+                "'agents-alert t3 off' before configuring native provider hooks.",
+                file=sys.stderr,
+            )
+            return 1
+        return remove_native_hooks(quiet=quiet)
     result = sync_hooks(quiet) if provider in (None, "codex") else 0
     for candidate, name in PROVIDER_NAMES.items():
         if candidate != provider and (provider is not None or not provider_installed(candidate)):
@@ -868,18 +961,27 @@ def test_all():
 
 
 def status():
-    homes = codex_homes()
-    configured = sum(hook_file_configured(home / "hooks.json") for home in homes)
-    trusted, total, issues = inspect_hook_trust(homes) if homes else (0, 0, [])
-    print(f"Codex hooks: {trusted}/{total} active ({configured}/{len(homes)} configured)")
-    for issue in issues:
-        print(f"  Warning: {issue}")
+    mode = t3_mode()
+    if mode == "only":
+        print("Native provider hooks: disabled (T3-only mode)")
+    else:
+        homes = codex_homes()
+        configured = sum(hook_file_configured(home / "hooks.json") for home in homes)
+        trusted, total, issues = inspect_hook_trust(homes) if homes else (0, 0, [])
+        print(f"Codex hooks: {trusted}/{total} active ({configured}/{len(homes)} configured)")
+        for issue in issues:
+            print(f"  Warning: {issue}")
     print(
         "Desktop notifications: "
         + ("freedesktop.org service" if shutil.which("notify-send") else "unavailable (notify-send missing)")
     )
     print(f"Phone: {phone().get('name', 'not paired') if phone_configured() else 'not paired'}")
-    print(f"T3 Code integration: {'on' if settings().get('t3_integration') is True else 'off'}")
+    t3_label = {
+        "only": "only (T3 Code events only)",
+        "on": "on",
+        "off": "off",
+    }[mode]
+    print(f"T3 Code integration: {t3_label}")
     failure_status = load_json(FAILURE_STATUS)
     failure_pid = failure_status.get("pid")
     failure_running = failure_status.get("running") is True and isinstance(failure_pid, int)
@@ -888,7 +990,8 @@ def status():
             os.kill(failure_pid, 0)
         except OSError:
             failure_running = False
-    print(f"Codex and T3 event watcher: {'active' if failure_running else 'inactive'}")
+    watcher_label = "T3 event watcher" if mode == "only" else "Codex and T3 event watcher"
+    print(f"{watcher_label}: {'active' if failure_running else 'inactive'}")
     if PHONE_DELIVER.exists() and phone_configured():
         result = run([str(PHONE_DELIVER), "status"], 10)
         if result.stdout:
@@ -908,8 +1011,8 @@ def main():
     subparsers.add_parser("status", help="show configuration and delivery status")
     subparsers.add_parser("test", help="send test notifications")
     subparsers.add_parser("watch", help=argparse.SUPPRESS)
-    t3_parser = subparsers.add_parser("t3", help="enable or disable optional T3 Code routing")
-    t3_parser.add_argument("state", choices=("on", "off"))
+    t3_parser = subparsers.add_parser("t3", help="configure optional T3 Code routing")
+    t3_parser.add_argument("state", choices=("on", "off", "only"))
     args = parser.parse_args()
 
     try:
@@ -924,9 +1027,13 @@ def main():
         if args.command == "watch":
             return watch_hooks()
         if args.command == "t3":
-            set_t3_enabled(args.state == "on")
-            print(f"T3 Code integration is now {args.state}.")
-            return 0
+            set_t3_mode(args.state)
+            sync_result = setup_providers(quiet=True)
+            if args.state == "only":
+                print("T3 Code integration is now only (alerts come exclusively from T3 Code).")
+            else:
+                print(f"T3 Code integration is now {args.state}.")
+            return sync_result
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

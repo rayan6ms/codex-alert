@@ -60,6 +60,13 @@ class FakePairingConnection:
 
 
 class HookSetupTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        patcher = patch.object(common, "SETTINGS_FILE", Path(temporary.name) / "settings.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_pairing_retries_a_dropped_success_response_safely(self):
         first = FakePairingConnection(
             b"same-certificate",
@@ -428,6 +435,118 @@ class HookSetupTests(unittest.TestCase):
                 self.assertEqual(MODULE.sync_hooks(quiet=True), 0)
 
             trust.assert_not_called()
+
+    def test_t3_only_setup_removes_native_hooks_and_preserves_unrelated_hooks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            codex_home = root / ".codex"
+            codex_home.mkdir()
+            codex_hooks = codex_home / "hooks.json"
+            other_codex = {"hooks": [{"type": "command", "command": "/usr/bin/other-codex"}]}
+            codex_hooks.write_text(
+                json.dumps({
+                    "description": "keep",
+                    "hooks": {
+                        "Stop": [other_codex, MODULE.hook_definition()],
+                        "Start": [{"hooks": [{"type": "command", "command": "/usr/bin/start"}]}],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            claude_settings = root / "claude-settings.json"
+            other_claude = {"hooks": [{"type": "command", "command": "impeccable hook"}]}
+            claude_settings.write_text(
+                json.dumps({
+                    "permissions": {"deny": ["Bash"]},
+                    "hooks": {
+                        "PostToolUse": [other_claude],
+                        "Stop": [
+                            other_claude,
+                            {"hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider claude-code"}]},
+                        ],
+                        "StopFailure": [
+                            {"hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider claude-code"}]},
+                        ],
+                        "PermissionRequest": [
+                            {"hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider claude-code"}]},
+                        ],
+                        "PreToolUse": [
+                            {
+                                "matcher": "^AskUserQuestion$",
+                                "hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider claude-code"}],
+                            },
+                        ],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            antigravity_hooks = root / "antigravity-hooks.json"
+            other_ag = {"Stop": [{"hooks": [{"command": "./custom.sh"}]}]}
+            antigravity_hooks.write_text(
+                json.dumps({
+                    "my-hook": other_ag,
+                    "agents-alert": {
+                        "Stop": [{"hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider antigravity --hook-event Stop"}]}],
+                        "PreToolUse": [{
+                            "matcher": "^ask_question$",
+                            "hooks": [{"type": "command", "command": f"{MODULE.HOOK_COMMAND} --provider antigravity --hook-event PreToolUse"}],
+                        }],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            trust_cache = root / "hook-trust-cache.json"
+            trust_cache.write_text("{}", encoding="utf-8")
+
+            common.set_t3_mode("only")
+            self.assertTrue(common.t3_enabled())
+            self.assertTrue(common.t3_only())
+            self.assertEqual(common.t3_mode(), "only")
+
+            configs = {"claude-code": claude_settings, "antigravity": antigravity_hooks}
+            with (
+                patch.object(MODULE, "codex_homes", return_value=[codex_home]),
+                patch.object(MODULE, "provider_config", side_effect=lambda provider: configs[provider]),
+                patch.object(MODULE, "HOOK_TRUST_CACHE", trust_cache),
+                patch.object(MODULE, "sync_hooks") as sync_hooks,
+            ):
+                self.assertEqual(MODULE.setup_providers(quiet=True), 0)
+                self.assertEqual(MODULE.setup_providers("claude-code", quiet=True), 1)
+
+            sync_hooks.assert_not_called()
+            self.assertFalse(trust_cache.exists())
+            codex_value = json.loads(codex_hooks.read_text(encoding="utf-8"))
+            self.assertEqual(codex_value["description"], "keep")
+            self.assertEqual(codex_value["hooks"]["Stop"], [other_codex])
+            self.assertEqual(codex_value["hooks"]["Start"][0]["hooks"][0]["command"], "/usr/bin/start")
+
+            claude_value = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(claude_value["permissions"], {"deny": ["Bash"]})
+            self.assertEqual(claude_value["hooks"], {"PostToolUse": [other_claude], "Stop": [other_claude]})
+
+            ag_value = json.loads(antigravity_hooks.read_text(encoding="utf-8"))
+            self.assertEqual(ag_value, {"my-hook": other_ag})
+
+            common.set_t3_mode("on")
+            self.assertTrue(common.t3_enabled())
+            self.assertFalse(common.t3_only())
+            self.assertEqual(common.t3_mode(), "on")
+
+    def test_t3_only_status_skips_codex_hook_trust_check(self):
+        import io
+        common.set_t3_mode("only")
+        with (
+            patch.object(MODULE, "inspect_hook_trust") as inspect_trust,
+            patch.object(MODULE, "phone_configured", return_value=False),
+            patch.object(MODULE, "load_json", return_value={"running": False}),
+            patch("sys.stdout", io.StringIO()) as stdout,
+        ):
+            self.assertEqual(MODULE.status(), 0)
+        inspect_trust.assert_not_called()
+        output = stdout.getvalue()
+        self.assertIn("Native provider hooks: disabled (T3-only mode)", output)
+        self.assertIn("T3 Code integration: only (T3 Code events only)", output)
+        self.assertIn("T3 event watcher:", output)
 
 
 if __name__ == "__main__":

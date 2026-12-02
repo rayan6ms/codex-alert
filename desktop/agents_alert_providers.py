@@ -86,6 +86,72 @@ def add_provider_hooks(config, provider, notifier):
         add_hook(hooks, "PreToolUse", f"{command} --hook-event PreToolUse", "^ask_question$")
 
 
+def is_provider_alert_hook(hook, provider):
+    if not isinstance(hook, dict):
+        return False
+    command = str(hook.get("command") or "")
+    if "codex-notify-stop" not in command:
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return f"--provider {provider}" in command
+    for index, token in enumerate(tokens[:-1]):
+        if token == "--provider" and tokens[index + 1] == provider:
+            return True
+    return False
+
+
+def remove_hooks_from_container(container, events, predicate):
+    if not isinstance(container, dict):
+        return
+    for event in events:
+        groups = container.get(event)
+        if not isinstance(groups, list):
+            continue
+        cleaned_groups = []
+        removed_any = False
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                cleaned_groups.append(group)
+                continue
+            original = group["hooks"]
+            retained = [hook for hook in original if not predicate(hook)]
+            if len(retained) != len(original):
+                removed_any = True
+                if retained:
+                    updated = dict(group)
+                    updated["hooks"] = retained
+                    cleaned_groups.append(updated)
+            else:
+                cleaned_groups.append(group)
+        if removed_any:
+            if cleaned_groups:
+                container[event] = cleaned_groups
+            else:
+                container.pop(event, None)
+
+
+def remove_provider_hooks(config, provider):
+    predicate = lambda hook: is_provider_alert_hook(hook, provider)
+    if provider == CLAUDE:
+        hooks = config.get("hooks")
+        if isinstance(hooks, dict):
+            remove_hooks_from_container(
+                hooks,
+                ("Stop", "StopFailure", "PermissionRequest", "PreToolUse"),
+                predicate,
+            )
+            if not hooks:
+                config.pop("hooks", None)
+    else:
+        hooks = config.get(ANTIGRAVITY_HOOK_NAME)
+        if isinstance(hooks, dict):
+            remove_hooks_from_container(hooks, ("Stop", "PreToolUse"), predicate)
+            if not hooks:
+                config.pop(ANTIGRAVITY_HOOK_NAME, None)
+
+
 def claude_event(payload):
     if payload.get("agent_id"):
         return None

@@ -34,6 +34,7 @@ from codex_alert_common import (
     t3_account,
     t3_codex_session,
     t3_enabled,
+    t3_only,
 )
 
 
@@ -834,11 +835,15 @@ def watch(connection, roots):
         t3_events = T3Events()
         if t3_enabled():
             t3_events.poll(T3_CURRENT_DB)
-        for root, _account in roots:
-            monitor.add_tree(root)
-        initialize(connection, roots, force=True)
-        if initialized(connection):
-            reconcile(connection, roots)
+        rollout_watching = not t3_only()
+        if rollout_watching:
+            for root, _account in roots:
+                monitor.add_tree(root)
+            initialize(connection, roots, force=True)
+            if initialized(connection):
+                reconcile(connection, roots)
+        else:
+            roots = []
 
         next_reconcile = time.monotonic() + RECONCILE_SECONDS
         next_account_scan = time.monotonic() + ACCOUNT_RESCAN_SECONDS
@@ -846,52 +851,80 @@ def watch(connection, roots):
         save_status(
             running=True,
             pid=os.getpid(),
+            mode="t3-only" if not rollout_watching else "all",
             roots=[str(root) for root, _account in roots],
             watched_directories=len(monitor.paths),
             last_error="",
         )
         while not stopping:
-            timeout = max(0, min(next_reconcile, next_account_scan, next_t3_poll) - time.monotonic())
+            deadlines = [next_t3_poll]
+            if rollout_watching:
+                deadlines.extend((next_reconcile, next_account_scan))
+            timeout = max(0, min(deadlines) - time.monotonic())
             poller.poll(min(1000, round(timeout * 1000)))
             changed = False
             overflow = False
-            accounts = {str(root): account for root, account in roots}
-            for descriptor, mask, _cookie, name in monitor.read_events():
-                if mask & IN_Q_OVERFLOW:
-                    overflow = True
-                    continue
-                directory = monitor.paths.get(descriptor)
-                if directory is None:
-                    continue
-                if mask & IN_IGNORED:
-                    monitor.paths.pop(descriptor, None)
-                    continue
-                candidate = directory / name if name else directory
-                if mask & IN_ISDIR:
-                    if mask & (IN_CREATE | IN_MOVED_TO):
-                        monitor.add_tree(candidate)
+            if rollout_watching:
+                accounts = {str(root): account for root, account in roots}
+                for descriptor, mask, _cookie, name in monitor.read_events():
+                    if mask & IN_Q_OVERFLOW:
                         overflow = True
-                    continue
-                if candidate.name.endswith(".jsonl") and mask & (
-                    IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO
-                ):
-                    account = next(
-                        (
-                            value for root, value in accounts.items()
-                            if candidate == Path(root) or Path(root) in candidate.parents
-                        ),
-                        "codex",
-                    )
-                    changed |= process_file(connection, candidate, account)
+                        continue
+                    directory = monitor.paths.get(descriptor)
+                    if directory is None:
+                        continue
+                    if mask & IN_IGNORED:
+                        monitor.paths.pop(descriptor, None)
+                        continue
+                    candidate = directory / name if name else directory
+                    if mask & IN_ISDIR:
+                        if mask & (IN_CREATE | IN_MOVED_TO):
+                            monitor.add_tree(candidate)
+                            overflow = True
+                        continue
+                    if candidate.name.endswith(".jsonl") and mask & (
+                        IN_MODIFY | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO
+                    ):
+                        account = next(
+                            (
+                                value for root, value in accounts.items()
+                                if candidate == Path(root) or Path(root) in candidate.parents
+                            ),
+                            "codex",
+                        )
+                        changed |= process_file(connection, candidate, account)
 
             now = time.monotonic()
             if now >= next_t3_poll:
+                want_rollouts = not t3_only()
+                if want_rollouts != rollout_watching:
+                    poller.unregister(monitor.fd)
+                    monitor.close()
+                    monitor = Inotify()
+                    poller.register(monitor.fd, select.POLLIN)
+                    rollout_watching = want_rollouts
+                    if rollout_watching:
+                        roots = session_roots()
+                        for root, _account in roots:
+                            monitor.add_tree(root)
+                        initialize(connection, roots, force=True)
+                        next_reconcile = now + RECONCILE_SECONDS
+                        next_account_scan = now + ACCOUNT_RESCAN_SECONDS
+                    else:
+                        roots = []
+                    save_status(
+                        running=True,
+                        pid=os.getpid(),
+                        mode="t3-only" if not rollout_watching else "all",
+                        roots=[str(root) for root, _account in roots],
+                        watched_directories=len(monitor.paths),
+                    )
                 if t3_enabled():
                     t3_events.poll(T3_CURRENT_DB)
                 else:
                     t3_events.identity = None
                 next_t3_poll = now + T3_POLL_SECONDS
-            if now >= next_account_scan:
+            if rollout_watching and now >= next_account_scan:
                 updated_roots = session_roots()
                 known = {str(root) for root, _account in roots}
                 for root, _account in updated_roots:
@@ -900,7 +933,7 @@ def watch(connection, roots):
                 roots = updated_roots
                 next_account_scan = now + ACCOUNT_RESCAN_SECONDS
                 overflow = True
-            if overflow or now >= next_reconcile:
+            if rollout_watching and (overflow or now >= next_reconcile):
                 reconcile(connection, roots)
                 next_reconcile = now + RECONCILE_SECONDS
                 changed = True
@@ -908,6 +941,7 @@ def watch(connection, roots):
                 save_status(
                     running=True,
                     pid=os.getpid(),
+                    mode="t3-only" if not rollout_watching else "all",
                     roots=[str(root) for root, _account in roots],
                     watched_directories=len(monitor.paths),
                     last_scan_at=time.time(),
@@ -931,11 +965,12 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        roots = session_roots()
+        roots = [] if t3_only() else session_roots()
         with connect_db() as connection:
             if args.once:
-                initialize(connection, roots, force=True)
-                reconcile(connection, roots)
+                if not t3_only():
+                    initialize(connection, roots, force=True)
+                    reconcile(connection, roots)
                 return 0
             watch(connection, roots)
     return 0

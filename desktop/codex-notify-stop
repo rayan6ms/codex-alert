@@ -32,6 +32,7 @@ from codex_alert_common import (
     phone_configured,
     t3_codex_session,
     t3_enabled,
+    t3_only,
     t3_session,
     t3_thread_metadata,
 )
@@ -396,24 +397,35 @@ def main():
         if args.provider == ANTIGRAVITY:
             response["decision"] = "allow" if args.hook_event == "PreToolUse" else "stop"
         try:
-            payload = (
-                claude_event(payload) if args.provider == CLAUDE
-                else antigravity_event(payload, args.hook_event)
-            )
-            if payload and not t3_handles_session(args.provider, payload.get("session_id")):
-                payload["provider"] = args.provider
-                if "request_id" in payload:
-                    outcome = "input"
-                else:
-                    outcome = "failure" if "error" in payload else "completion"
-                dispatch(payload, args.provider, outcome)
+            if t3_only():
+                log({"event": "t3-only-ignored", "provider": args.provider})
+            else:
+                payload = (
+                    claude_event(payload) if args.provider == CLAUDE
+                    else antigravity_event(payload, args.hook_event)
+                )
+                if payload and not t3_handles_session(args.provider, payload.get("session_id")):
+                    payload["provider"] = args.provider
+                    if "request_id" in payload:
+                        outcome = "input"
+                    else:
+                        outcome = "failure" if "error" in payload else "completion"
+                    dispatch(payload, args.provider, outcome)
         except OSError as exc:
             log({"event": "hook-dispatch-failed", "provider": args.provider, "error": repr(exc)})
         print(json.dumps(response))
         return 0
 
     account = account_name(args.account)
-    if is_ephemeral_codex_exec():
+    if t3_only() and not str(payload.get("t3_thread_id") or "").strip():
+        log({
+            "event": "t3-only-ignored",
+            "account": account,
+            "session_id": payload.get("session_id"),
+            "turn_id": payload.get("turn_id"),
+        })
+        result = 0
+    elif is_ephemeral_codex_exec():
         log({
             "event": "ephemeral-completion-ignored",
             "account": account,

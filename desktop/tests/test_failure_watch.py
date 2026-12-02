@@ -500,6 +500,75 @@ class T3EventTests(unittest.TestCase):
         self.assertEqual(payload["thread_title"], "Configure Google AI Pro for T3 Code")
         self.assertTrue(payload["is_scratch"])
 
+    def test_t3_only_watch_skips_codex_rollouts_and_polls_t3(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            connection = MODULE.connect_db(root / "state.sqlite3")
+            self.addCleanup(connection.close)
+
+            class FakeInotify:
+                def __init__(self):
+                    self.fd = 99
+                    self.paths = {}
+                    self.added = []
+                    self.closed = False
+
+                def add_tree(self, path):
+                    self.added.append(path)
+
+                def read_events(self):
+                    return []
+
+                def close(self):
+                    self.closed = True
+
+            class FakePoller:
+                def __init__(self):
+                    self.calls = 0
+
+                def register(self, _fd, _mask):
+                    pass
+
+                def unregister(self, _fd):
+                    pass
+
+                def poll(self, _timeout):
+                    self.calls += 1
+                    if self.calls >= 2:
+                        raise SystemExit(0)
+                    return []
+
+            inotify = FakeInotify()
+            t3_polls = []
+
+            class FakeT3Events:
+                def __init__(self):
+                    self.identity = None
+
+                def poll(self, path, dispatch=None):
+                    t3_polls.append(path)
+
+            with (
+                patch.object(MODULE, "Inotify", return_value=inotify),
+                patch.object(MODULE.select, "poll", return_value=FakePoller()),
+                patch.object(MODULE, "T3Events", FakeT3Events),
+                patch.object(MODULE, "t3_enabled", return_value=True),
+                patch.object(MODULE, "t3_only", return_value=True),
+                patch.object(MODULE, "initialize") as init_rollouts,
+                patch.object(MODULE, "reconcile") as reconcile_rollouts,
+                patch.object(MODULE, "save_status") as save_status,
+                self.assertRaises(SystemExit),
+            ):
+                MODULE.watch(connection, [(root / "sessions", "codex")])
+
+            self.assertEqual(inotify.added, [])
+            init_rollouts.assert_not_called()
+            reconcile_rollouts.assert_not_called()
+            self.assertGreaterEqual(len(t3_polls), 2)
+            self.assertTrue(
+                any(call.kwargs.get("mode") == "t3-only" for call in save_status.call_args_list)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -113,7 +113,11 @@ is needed.
 
 ## Optional T3 Code integration
 
-Run `agents-alert t3 on` to enable alerts from the local T3 Code database.
+Run `agents-alert t3 on` to enable alerts from the local T3 Code database
+alongside native provider hooks, or `agents-alert t3 only` to alert exclusively
+from T3 Code runs and disable native Codex, Claude Code, and Antigravity hooks
+(so other apps or scripts calling those providers won't trigger alerts). Use
+`agents-alert t3 off` to return to native provider hooks only.
 Enable the matching option in Android to open the exact T3 thread from a
 notification. Android asks for Usage Access when you enable automatic clearing
 when T3 opens.
